@@ -1,3 +1,4 @@
+import gc
 import asyncio
 import base64
 import binascii
@@ -556,6 +557,17 @@ def approve_draft(draft_id: int, payload: ApproveRequest):
         con.execute("UPDATE drafts SET status=?, error='', updated_at=? WHERE id=?", (status, now(), draft_id))
     return {"ok": True, "status": status}
 
+def _rss_mb():
+    """Current memory use of this process in MB (Linux). Used for logging so memory problems are visible in Render logs."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024)
+    except Exception:
+        pass
+    return -1
+
 _brevo_client = None
 def _get_brevo_client():
     """One shared HTTP client for all Brevo sends. Creating a new client (and SSL context) per email wastes a lot of memory."""
@@ -774,6 +786,7 @@ async def process_campaign(campaign_id: int, payload: CampaignProcessRequest):
                                 (error, now(), contact["queue_id"]))
                 return {"email": contact["email"], "error": error}
 
+    rss_before = _rss_mb()
     results = await asyncio.gather(*(send_one(c) for c in selected))
     for r in results:
         if r is None:
@@ -782,6 +795,11 @@ async def process_campaign(campaign_id: int, payload: CampaignProcessRequest):
             failed += 1
             if len(batch_errors) < 5:
                 batch_errors.append(r)
+    # Free memory held by this batch (attachment copies, SSL buffers) before the next request arrives.
+    campaign_attachments = None
+    templates = None
+    gc.collect()
+    print(f"[campaign {campaign_id}] batch sent={sent} failed={failed} memory {rss_before}MB -> {_rss_mb()}MB", flush=True)
     with db() as con:
         counts = {r["status"]: r["n"] for r in con.execute(
             "SELECT status, COUNT(*) n FROM campaign_recipients WHERE campaign_id=? GROUP BY status", (campaign_id,)).fetchall()}
@@ -791,7 +809,7 @@ async def process_campaign(campaign_id: int, payload: CampaignProcessRequest):
         con.execute("UPDATE campaigns SET status=?, updated_at=? WHERE id=?", (status, now(), campaign_id))
     return {"campaign_id": campaign_id, "processed": len(selected), "sent_this_batch": sent,
             "failed_this_batch": failed, "sent": counts.get("sent", 0), "failed": counts.get("failed", 0),
-            "pending": pending, "done": pending == 0 and sending == 0, "errors": batch_errors}
+            "pending": pending, "done": pending == 0 and sending == 0, "errors": batch_errors, "memory_mb": _rss_mb()}
 
 @app.get("/api/campaigns/{campaign_id}/failures")
 def campaign_failures(campaign_id: int):
