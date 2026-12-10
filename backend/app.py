@@ -35,7 +35,7 @@ FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "https://bulk-mail-frontend.onren
 _DEFAULT_CORS = f"{FRONTEND_ORIGIN},http://localhost:5173,http://127.0.0.1:5173"
 CORS_ORIGINS = [origin.strip().rstrip("/") for origin in os.getenv("CORS_ORIGINS", _DEFAULT_CORS).split(",") if origin.strip()]
 CORS_ORIGIN_REGEX = os.getenv("CORS_ORIGIN_REGEX", "").strip() or None  # e.g. https://.*--your-site\\.netlify\\.app
-MAX_SEND_PER_REQUEST = max(1, min(int(os.getenv("MAX_SEND_PER_REQUEST", "20")), 100))
+MAX_SEND_PER_REQUEST = max(1, min(int(os.getenv("MAX_SEND_PER_REQUEST", "100")), 100))
 
 GEMINI_FALLBACK_MODELS = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip() and m.strip() != GEMINI_MODEL]
 GEMINI_MAX_RETRIES = max(0, min(int(os.getenv("GEMINI_MAX_RETRIES", "2")), 5))          # retries after the first attempt
@@ -141,6 +141,23 @@ def now():
 def normalize_consent(value: str) -> bool:
     return (value or "").strip().lower() in {"yes", "true", "1", "y", "consented"}
 
+DOMAIN_FIXES = {
+    "gmail.con": "gmail.com", "gamil.com": "gmail.com", "gmqil.com": "gmail.com",
+    "gmai.com": "gmail.com", "gmial.com": "gmail.com", "gmail.comcom": "gmail.com",
+    "gmail.comn": "gmail.com", "gmail.comm": "gmail.com", "gmail.co": "gmail.com",
+    "gmail.cm": "gmail.com", "yahoo.coms": "yahoo.com", "yahoo.con": "yahoo.com",
+    "hotmail.con": "hotmail.com", "outlook.con": "outlook.com",
+}
+
+def clean_email(value: str) -> str:
+    """Remove stray spaces/quotes and fix obvious domain typos (gmail.con -> gmail.com)."""
+    value = re.sub(r"\s+", "", (value or "")).strip("\"'<>,;").lower()
+    if "@" in value:
+        local, _, domain = value.rpartition("@")
+        domain = DOMAIN_FIXES.get(domain, domain)
+        value = f"{local}@{domain}"
+    return value
+
 def safe_email(value: str) -> bool:
     value = (value or "").strip()
     return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value))
@@ -202,7 +219,7 @@ def validate_attachments(items) -> list[dict]:
     return clean
 
 class CampaignProcessRequest(BaseModel):
-    limit: int = Field(default=20, ge=1, le=100)
+    limit: int = Field(default=100, ge=1, le=100)
 
 @app.get("/")
 def root():
@@ -270,17 +287,25 @@ async def upload_contacts(file: UploadFile = File(...)):
     normalized_headers = [norm_header(h) for h in reader.fieldnames]
     if "email" not in normalized_headers:
         raise HTTPException(400, "CSV must contain an Email column (e.g. Email or email).")
-    added, updated, skipped = 0, 0, 0
+    added, updated, skipped, duplicates, fixed = 0, 0, 0, 0, 0
+    seen_in_file = set()
     with db() as con:
         for source in reader:
             row = {}
             for original_key, value in source.items():
                 key = norm_header(original_key)
                 row[key] = (value or "").strip()
-            email = row.get("email", "").lower()
+            raw_email = row.get("email", "").lower()
+            email = clean_email(raw_email)
             if not safe_email(email):
                 skipped += 1
                 continue
+            if email != raw_email.strip():
+                fixed += 1
+            if email in seen_in_file:
+                duplicates += 1
+                continue
+            seen_in_file.add(email)
             values = (
                 email, row.get("name", "")[:200], row.get("company", "")[:200],
                 row.get("role", "")[:200], row.get("context", "")[:2000],
@@ -305,6 +330,8 @@ async def upload_contacts(file: UploadFile = File(...)):
         "added": added,
         "updated": updated,
         "skipped": skipped,
+        "duplicates": duplicates,
+        "fixed": fixed,
         "message": "Contacts imported. Consent was read from the CSV; only use yes when valid permission exists."
     }
 
@@ -655,7 +682,7 @@ def create_campaign(payload: CampaignCreateRequest):
                 total = con.execute("SELECT COUNT(*) n FROM campaign_recipients WHERE campaign_id=?", (existing["id"],)).fetchone()["n"]
                 names = [a["name"] for a in json.loads(existing["attachments_json"] or "[]")]
                 return {"campaign_id": existing["id"], "total": total, "status": existing["status"],
-                        "batch_size": min(MAX_SEND_PER_REQUEST, 20), "attachments": names, "duplicate": True}
+                        "batch_size": MAX_SEND_PER_REQUEST, "attachments": names, "duplicate": True}
         recipients = con.execute("SELECT id FROM contacts WHERE consent=1 ORDER BY id").fetchall()
         if not recipients:
             raise HTTPException(400, "No authorized contacts found. Import contacts and mark permission only where valid consent exists.")
@@ -664,7 +691,7 @@ def create_campaign(payload: CampaignCreateRequest):
         campaign_id = cur.lastrowid
         con.executemany("INSERT INTO campaign_recipients(campaign_id,contact_id,status,updated_at) VALUES(?,?,'pending',?)",
                         [(campaign_id, r["id"], timestamp) for r in recipients])
-    return {"campaign_id": campaign_id, "total": len(recipients), "status": "queued", "batch_size": min(MAX_SEND_PER_REQUEST, 20), "attachments": [a["name"] for a in attachments]}
+    return {"campaign_id": campaign_id, "total": len(recipients), "status": "queued", "batch_size": MAX_SEND_PER_REQUEST, "attachments": [a["name"] for a in attachments]}
 
 @app.get("/api/campaigns/{campaign_id}")
 def get_campaign(campaign_id: int):
@@ -681,7 +708,7 @@ def get_campaign(campaign_id: int):
 
 @app.post("/api/campaigns/{campaign_id}/process")
 async def process_campaign(campaign_id: int, payload: CampaignProcessRequest):
-    limit = min(payload.limit, MAX_SEND_PER_REQUEST, 20)
+    limit = min(payload.limit, MAX_SEND_PER_REQUEST)
     with db() as con:
         campaign = con.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
         if not campaign:
@@ -716,23 +743,34 @@ async def process_campaign(campaign_id: int, payload: CampaignProcessRequest):
         campaign_attachments = []
     sent = failed = 0
     batch_errors = []
-    for contact in selected:
+    # Send up to 100 emails per request, 10 at a time, so one batch finishes quickly.
+    sem = asyncio.Semaphore(10)
+
+    async def send_one(contact):
         subject = personalize_template(templates["subject_template"], contact)
         body = personalize_template(templates["body_template"], contact)
-        try:
-            message_id = await send_via_brevo(contact["email"], contact["name"], subject, body, campaign_attachments)
-            with db() as con:
-                con.execute("UPDATE campaign_recipients SET status='sent', provider_message_id=?, error='', updated_at=? WHERE id=?",
-                            (message_id, now(), contact["queue_id"]))
+        async with sem:
+            try:
+                message_id = await send_via_brevo(contact["email"], contact["name"], subject, body, campaign_attachments)
+                with db() as con:
+                    con.execute("UPDATE campaign_recipients SET status='sent', provider_message_id=?, error='', updated_at=? WHERE id=?",
+                                (message_id, now(), contact["queue_id"]))
+                return None
+            except Exception as exc:
+                error = str(exc)[:1000]
+                with db() as con:
+                    con.execute("UPDATE campaign_recipients SET status='failed', error=?, updated_at=? WHERE id=?",
+                                (error, now(), contact["queue_id"]))
+                return {"email": contact["email"], "error": error}
+
+    results = await asyncio.gather(*(send_one(c) for c in selected))
+    for r in results:
+        if r is None:
             sent += 1
-        except Exception as exc:
-            error = str(exc)[:1000]
-            with db() as con:
-                con.execute("UPDATE campaign_recipients SET status='failed', error=?, updated_at=? WHERE id=?",
-                            (error, now(), contact["queue_id"]))
+        else:
             failed += 1
             if len(batch_errors) < 5:
-                batch_errors.append({"email": contact["email"], "error": error})
+                batch_errors.append(r)
     with db() as con:
         counts = {r["status"]: r["n"] for r in con.execute(
             "SELECT status, COUNT(*) n FROM campaign_recipients WHERE campaign_id=? GROUP BY status", (campaign_id,)).fetchall()}
