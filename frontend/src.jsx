@@ -118,6 +118,19 @@ function App() {
       await refresh();
     } catch (err) { showError(err); } finally { setBusy(false); }
   }
+  async function setConsentAll(approved) {
+    if (!contacts.length) return;
+    const ok = window.confirm(approved
+      ? `Mark ALL ${contacts.length} contact(s) as authorized?\n\nContinue only if you genuinely have permission to email every one of them.`
+      : `Remove authorization from ALL ${contacts.length} contact(s)?`);
+    if (!ok) return;
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const r = await request("/contacts/consent-all", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ approved }) });
+      setMessage(approved ? `All ${r.updated} contact(s) marked as authorized.` : `Authorization removed from all ${r.updated} contact(s).`);
+      await refresh();
+    } catch (err) { showError(err); } finally { setBusy(false); }
+  }
   async function generateTemplate() {
     if (busy) return;
     setBusy(true); setError(""); setMessage(""); setAiError(null);
@@ -186,7 +199,7 @@ function App() {
     <section className="panel">
       <div className="section-head"><div><h2>1. Import contacts</h2><p>CSV headers: email, consent, name, company, role, context</p></div><label className="upload">Choose CSV<input type="file" accept=".csv,text/csv" onChange={upload} disabled={busy}/></label></div>
       <div className="notice">Only mark permission for contacts you are genuinely authorized to email. Uploading a contact alone is not consent. The bulk campaign sends only to contacts marked as authorized.</div>
-      <div className="table-wrap"><table><thead><tr><th>Email</th><th>Name</th><th>Company</th><th>Permission</th><th>Authorize</th></tr></thead><tbody>
+      <div className="table-wrap"><table><thead><tr><th>Email</th><th>Name</th><th>Company</th><th>Permission</th><th>Authorize <div style={{display:"flex",gap:6,marginTop:6}}><button disabled={busy || !contacts.length} onClick={() => setConsentAll(true)}>Permission all</button><button className="secondary" disabled={busy || !contacts.length} onClick={() => setConsentAll(false)}>Remove all</button></div></th></tr></thead><tbody>
         {contacts.map(c => <tr key={safeText(c.id)}><td>{safeText(c.email)}</td><td>{safeText(c.name)}</td><td>{safeText(c.company)}</td><td><span className={statusClass(c.consent ? "consented" : "not-consented")}>{c.consent ? "yes" : "no"}</span></td><td><button className={c.consent ? "secondary" : ""} disabled={busy} onClick={() => setConsent(c, !c.consent)}>{c.consent ? "Remove" : "I have permission"}</button></td></tr>)}
         {!contacts.length && <tr><td colSpan="5" className="empty">No contacts yet. Upload a CSV to get started.</td></tr>}
       </tbody></table></div>
