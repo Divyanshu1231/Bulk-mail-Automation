@@ -35,6 +35,7 @@ FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "https://bulk-mail-frontend.onren
 _DEFAULT_CORS = f"{FRONTEND_ORIGIN},http://localhost:5173,http://127.0.0.1:5173"
 CORS_ORIGINS = [origin.strip().rstrip("/") for origin in os.getenv("CORS_ORIGINS", _DEFAULT_CORS).split(",") if origin.strip()]
 CORS_ORIGIN_REGEX = os.getenv("CORS_ORIGIN_REGEX", "").strip() or None  # e.g. https://.*--your-site\\.netlify\\.app
+SEND_CONCURRENCY = max(1, min(int(os.getenv("SEND_CONCURRENCY", "3")), 10))
 MAX_SEND_PER_REQUEST = max(1, min(int(os.getenv("MAX_SEND_PER_REQUEST", "100")), 100))
 
 GEMINI_FALLBACK_MODELS = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip() and m.strip() != GEMINI_MODEL]
@@ -555,6 +556,15 @@ def approve_draft(draft_id: int, payload: ApproveRequest):
         con.execute("UPDATE drafts SET status=?, error='', updated_at=? WHERE id=?", (status, now(), draft_id))
     return {"ok": True, "status": status}
 
+_brevo_client = None
+def _get_brevo_client():
+    """One shared HTTP client for all Brevo sends. Creating a new client (and SSL context) per email wastes a lot of memory."""
+    global _brevo_client
+    if _brevo_client is None or _brevo_client.is_closed:
+        _brevo_client = httpx.AsyncClient(timeout=60, transport=_brevo_transport,
+                                          limits=httpx.Limits(max_connections=5, max_keepalive_connections=5))
+    return _brevo_client
+
 async def send_via_brevo(email: str, name: str, subject: str, body: str, attachments: Optional[list] = None):
     if not BREVO_API_KEY or not BREVO_SENDER_EMAIL:
         raise HTTPException(400, "Set BREVO_API_KEY and BREVO_SENDER_EMAIL in backend/.env.")
@@ -566,12 +576,13 @@ async def send_via_brevo(email: str, name: str, subject: str, body: str, attachm
     }
     if attachments:
         payload["attachment"] = [{"name": a["name"], "content": a["content"]} for a in attachments]
-    async with httpx.AsyncClient(timeout=60, transport=_brevo_transport) as client:
-        response = await client.post(
-            "https://api.brevo.com/v3/smtp/email",
-            headers={"api-key": BREVO_API_KEY, "accept": "application/json", "content-type": "application/json"},
-            json=payload
-        )
+    client = _get_brevo_client()
+    response = await client.post(
+        "https://api.brevo.com/v3/smtp/email",
+        headers={"api-key": BREVO_API_KEY, "accept": "application/json", "content-type": "application/json"},
+        json=payload
+    )
+    del payload
     if response.status_code >= 400:
         text = response.text[:800]
         if response.status_code == 401 and "unrecognised IP" in text:
@@ -743,8 +754,8 @@ async def process_campaign(campaign_id: int, payload: CampaignProcessRequest):
         campaign_attachments = []
     sent = failed = 0
     batch_errors = []
-    # Send up to 100 emails per request, 10 at a time, so one batch finishes quickly.
-    sem = asyncio.Semaphore(10)
+    # Send up to 100 emails per request, only a few at a time, to stay inside the 512 MB memory limit (attachments are large).
+    sem = asyncio.Semaphore(SEND_CONCURRENCY)
 
     async def send_one(contact):
         subject = personalize_template(templates["subject_template"], contact)
