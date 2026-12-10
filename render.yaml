@@ -27,7 +27,7 @@ services:
       - key: CORS_ORIGINS
         value: https://bulk-mail-frontend.onrender.com,http://localhost:5173,http://127.0.0.1:5173
       - key: MAX_SEND_PER_REQUEST
-        value: "100"
+        value: "20"
       - key: DATABASE_PATH
         value: ./email_automation.db
     # For persistent SQLite: change plan to starter, uncomment, and set DATABASE_PATH=/var/data/email_automation.db
