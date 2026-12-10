@@ -232,6 +232,15 @@ def set_contact_consent(contact_id: int, payload: ApproveRequest):
     return {"ok": True, "consent": payload.approved}
 
 
+@app.post("/api/contacts/consent-all")
+def set_all_contacts_consent(payload: ApproveRequest):
+    # Bulk version: user confirms (in the UI) they are authorized to email ALL listed contacts.
+    with db() as con:
+        cur = con.execute("UPDATE contacts SET consent=?", (int(payload.approved),))
+        count = cur.rowcount
+    return {"ok": True, "consent": payload.approved, "updated": count}
+
+
 @app.post("/api/contacts/upload")
 async def upload_contacts(file: UploadFile = File(...)):
     if not file.filename.lower().endswith(".csv"):
