@@ -260,6 +260,17 @@ def set_all_contacts_consent(payload: ApproveRequest):
     return {"ok": True, "consent": payload.approved, "updated": count}
 
 
+@app.post("/api/contacts/delete-all")
+def delete_all_contacts():
+    # Start fresh: removes every contact plus their drafts and campaign queue rows.
+    with db() as con:
+        con.execute("DELETE FROM campaign_recipients")
+        con.execute("DELETE FROM drafts")
+        cur = con.execute("DELETE FROM contacts")
+        count = cur.rowcount
+    return {"ok": True, "deleted": count}
+
+
 @app.post("/api/contacts/upload")
 async def upload_contacts(file: UploadFile = File(...)):
     if not file.filename.lower().endswith(".csv"):
