@@ -106,7 +106,7 @@ function App() {
     try {
       const form = new FormData(); form.append("file", file);
       const result = await request("/contacts/upload", { method: "POST", body: form });
-      setMessage(`CSV imported: ${result.added} added, ${result.updated || 0} updated, ${result.skipped} skipped.`);
+      setMessage(`CSV imported: ${result.added} new, ${result.updated || 0} already existed, ${result.duplicates || 0} duplicate rows in file ignored, ${result.fixed || 0} emails auto-fixed (typo/space), ${result.skipped} invalid skipped.`);
       await refresh();
     } catch (err) { showError(err); } finally { setBusy(false); e.target.value = ""; }
   }
@@ -167,7 +167,7 @@ function App() {
       setProgress(latest);
       // Process one small batch per request so a single long HTTP request doesn't handle all 5,000 recipients.
       while (true) {
-        const batch = await request(`/campaigns/${campaign.campaign_id}/process`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limit: campaign.batch_size || 20 }) });
+        const batch = await request(`/campaigns/${campaign.campaign_id}/process`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limit: campaign.batch_size || 100 }) }, 3);
         latest = { sent: batch.sent || 0, failed: batch.failed || 0, pending: batch.pending || 0, total: campaign.total };
         setProgress(latest);
         if (!firstError && batch.errors?.length) firstError = `${batch.errors[0].email}: ${batch.errors[0].error}`;
@@ -239,7 +239,7 @@ function App() {
     </section>
     <section className="panel">
       <h2>3. Send campaign in batches</h2>
-      <p>Only authorized contacts are queued. Each request processes up to {Math.min(health?.max_send_per_request || 20, 20)} emails to avoid one giant request. Sending 5,000 emails still depends on your provider's daily quota and account limits.</p>
+      <p>Only authorized contacts are queued. Each request processes up to {Math.min(health?.max_send_per_request || 100, 100)} emails to avoid one giant request. Sending 5,000 emails still depends on your provider's daily quota and account limits.</p>
       {error && <div className="alert error"><span><b>Problem:</b> {error}</span><button onClick={() => setError("")}>×</button></div>}
       <button onClick={sendCampaign} disabled={busy || !subject.trim() || !body.trim() || !consented}>{busy ? "Campaign processing…" : `Send to ${consented} authorized contact(s)`}</button>
       {progress && <div style={{marginTop:16}}><strong>Campaign progress</strong><p>Sent: {progress.sent} · Failed: {progress.failed} · Pending: {progress.pending} / {progress.total}</p><div style={{height:10,background:"#e5e7eb",borderRadius:99,overflow:"hidden"}}><div style={{height:"100%",width:`${progress.total ? ((progress.sent + progress.failed) / progress.total) * 100 : 0}%`,background:"#2563eb",transition:"width .2s"}}/></div></div>}
